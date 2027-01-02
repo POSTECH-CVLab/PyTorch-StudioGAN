@@ -1202,9 +1202,13 @@ class WORKER(object):
     # -----------------------------------------------------------------------------
     # visualize shifted fourier spectrums of real and fake images
     # -----------------------------------------------------------------------------
-    def run_frequency_analysis(self, dataloader):
+    def run_frequency_analysis(self, dataloader, max_images=5000):
         if len(dataloader) == 0:
             raise ValueError("Frequency analysis requires a nonempty dataloader.")
+        if len(dataloader.dataset) > max_images:  # median filtering is slow on CPU, so use a random subset
+            indices = torch.randperm(len(dataloader.dataset))[:max_images].tolist()
+            dataloader = torch.utils.data.DataLoader(torch.utils.data.Subset(dataloader.dataset, indices),
+                                                     batch_size=dataloader.batch_size, num_workers=dataloader.num_workers)
         if self.global_rank == 0:
             self.logger.info("Run frequency analysis on {} batches of {} images.".format(
                 len(dataloader), self.RUN.ref_dataset))
@@ -1224,7 +1228,7 @@ class WORKER(object):
             def log_spectrum(image):
                 gray = 0.2989 * image[0] + 0.5870 * image[1] + 0.1140 * image[2]
                 residual = gray - ndimage.median_filter(gray, size=gray.shape[0] // 8)
-                return 20 * np.log(np.abs(np.fft.fftshift(np.fft.fft2(residual))))
+                return 20 * np.log(np.maximum(np.abs(np.fft.fftshift(np.fft.fft2(residual))), 1e-8))
 
             for real_images, _ in tqdm(dataloader):
                 fake_images, fake_labels, _, _, _, _, _ = sample.generate_images(z_prior=self.MODEL.z_prior,
