@@ -1202,10 +1202,16 @@ class WORKER(object):
     # -----------------------------------------------------------------------------
     # visualize shifted fourier spectrums of real and fake images
     # -----------------------------------------------------------------------------
-    def run_frequency_analysis(self, dataloader):
+    def run_frequency_analysis(self, dataloader, max_images=5000):
+        if len(dataloader) == 0:
+            raise ValueError("Frequency analysis requires a nonempty dataloader.")
+        if len(dataloader.dataset) > max_images:  # median filtering is slow on CPU, so use a random subset
+            indices = torch.randperm(len(dataloader.dataset))[:max_images].tolist()
+            dataloader = torch.utils.data.DataLoader(torch.utils.data.Subset(dataloader.dataset, indices),
+                                                     batch_size=dataloader.batch_size, num_workers=dataloader.num_workers)
         if self.global_rank == 0:
-            self.logger.info("Run frequency analysis (use {num} fake and {ref} images).".\
-                             format(num=len(dataloader), ref=self.RUN.ref_dataset))
+            self.logger.info("Run frequency analysis on {} batches of {} images.".format(
+                len(dataloader), self.RUN.ref_dataset))
         if self.gen_ctlr.standing_statistics:
             self.gen_ctlr.std_stat_counter += 1
 
@@ -1214,13 +1220,20 @@ class WORKER(object):
             misc.make_GAN_untrainable(self.Gen, self.Gen_ema, self.Dis)
             generator, generator_mapping, generator_synthesis = self.gen_ctlr.prepare_generator()
 
-            data_iter = iter(dataloader)
-            num_batches = len(dataloader) // self.OPTIMIZATION.batch_size
-            for i in range(num_batches):
-                real_images, real_labels = next(data_iter)
+            # Accumulate per image so the final short batch receives its actual weight.
+            count = 0
+            real_gray_spectrum = 0.0
+            fake_gray_spectrum = 0.0
+
+            def log_spectrum(image):
+                gray = 0.2989 * image[0] + 0.5870 * image[1] + 0.1140 * image[2]
+                residual = gray - ndimage.median_filter(gray, size=gray.shape[0] // 8)
+                return 20 * np.log(np.maximum(np.abs(np.fft.fftshift(np.fft.fft2(residual))), 1e-8))
+
+            for real_images, _ in tqdm(dataloader):
                 fake_images, fake_labels, _, _, _, _, _ = sample.generate_images(z_prior=self.MODEL.z_prior,
                                                                           truncation_factor=self.RUN.truncation_factor,
-                                                                          batch_size=self.OPTIMIZATION.batch_size,
+                                                                          batch_size=len(real_images),
                                                                           z_dim=self.MODEL.z_dim,
                                                                           num_classes=self.DATA.num_classes,
                                                                           y_sampler="totally_random",
@@ -1243,39 +1256,19 @@ class WORKER(object):
                 real_images = np.asarray((real_images + 1) * 127.5, np.uint8)
                 fake_images = np.asarray((fake_images + 1) * 127.5, np.uint8)
 
-                if i == 0:
-                    real_array = real_images
-                    fake_array = fake_images
-                else:
-                    real_array = np.concatenate([real_array, real_images], axis=0)
-                    fake_array = np.concatenate([fake_array, fake_images], axis=0)
+                for j in range(len(real_images)):
+                    real_gray_spectrum += log_spectrum(real_images[j])
+                    fake_gray_spectrum += log_spectrum(fake_images[j])
+                    count += 1
 
-            N, C, H, W = np.shape(real_array)
-            real_r, real_g, real_b = real_array[:, 0, :, :], real_array[:, 1, :, :], real_array[:, 2, :, :]
-            real_gray = 0.2989 * real_r + 0.5870 * real_g + 0.1140 * real_b
-            fake_r, fake_g, fake_b = fake_array[:, 0, :, :], fake_array[:, 1, :, :], fake_array[:, 2, :, :]
-            fake_gray = 0.2989 * fake_r + 0.5870 * fake_g + 0.1140 * fake_b
-            for j in tqdm(range(N)):
-                real_gray_f = np.fft.fft2(real_gray[j] - ndimage.median_filter(real_gray[j], size=H // 8))
-                fake_gray_f = np.fft.fft2(fake_gray[j] - ndimage.median_filter(fake_gray[j], size=H // 8))
-
-                real_gray_f_shifted = np.fft.fftshift(real_gray_f)
-                fake_gray_f_shifted = np.fft.fftshift(fake_gray_f)
-
-                if j == 0:
-                    real_gray_spectrum = 20 * np.log(np.abs(real_gray_f_shifted)) / N
-                    fake_gray_spectrum = 20 * np.log(np.abs(fake_gray_f_shifted)) / N
-                else:
-                    real_gray_spectrum += 20 * np.log(np.abs(real_gray_f_shifted)) / N
-                    fake_gray_spectrum += 20 * np.log(np.abs(fake_gray_f_shifted)) / N
-
-        misc.plot_spectrum_image(real_spectrum=real_gray_spectrum,
-                                 fake_spectrum=fake_gray_spectrum,
+        misc.make_GAN_trainable(self.Gen, self.Gen_ema, self.Dis)
+        if count == 0:
+            raise ValueError("Frequency analysis received no images.")
+        misc.plot_spectrum_image(real_spectrum=real_gray_spectrum / count,
+                                 fake_spectrum=fake_gray_spectrum / count,
                                  directory=join(self.RUN.save_dir, "figures", self.run_name),
                                  logger=self.logger,
                                  logging=self.global_rank == 0 and self.logger)
-
-        misc.make_GAN_trainable(self.Gen, self.Gen_ema, self.Dis)
 
     # -----------------------------------------------------------------------------
     # visualize discriminator's embeddings of real or fake images using TSNE
